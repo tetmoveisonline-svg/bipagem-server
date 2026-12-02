@@ -719,16 +719,25 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);min-height:1
             <button class="btn btn-primary" onclick="addRetorno()">Registrar</button>
           </div>
         </div>
-        <div class="export-bar">
+        <div class="export-bar" style="gap:10px;flex-wrap:wrap;">
+          <div style="display:flex;gap:8px;align-items:center;flex:1;min-width:260px;">
+            <input type="text" id="ret-busca" placeholder="Pesquisar etiqueta" oninput="retBuscar()" onkeydown="if(event.key==='Enter'){event.preventDefault();retBuscar(true);}"
+              style="flex:1;max-width:320px;background:var(--surface);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:7px 10px;font-size:12px;font-family:var(--mono);"/>
+            <button class="btn-export" id="ret-limpar" onclick="retLimparBusca()" style="display:none;">Limpar</button>
+          </div>
           <span class="export-label" id="ret-label">0 retornos</span>
           <button class="btn-export" onclick="exportCSV('retornos')">&#8595; CSV</button>
         </div>
         <div class="table-wrap"><div class="tbl-scroll-full">
           <table class="data-table">
-            <thead><tr><th>Data</th><th>Hora</th><th>Etiqueta</th><th>Motivo</th><th></th></tr></thead>
-            <tbody id="ret-tbody"><tr><td colspan="5" class="empty-state">Nenhum retorno.</td></tr></tbody>
+            <thead><tr><th>Data</th><th>Hora</th><th>Etiqueta</th><th>Motivo</th><th>Voltou para separação</th><th></th></tr></thead>
+            <tbody id="ret-tbody"><tr><td colspan="6" class="empty-state">Nenhum retorno.</td></tr></tbody>
           </table>
         </div></div>
+        <div id="ret-paginacao" style="display:none;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 14px;background:var(--surface);border:1px solid var(--border);border-top:none;border-radius:0 0 8px 8px;font-size:12px;color:var(--text2);">
+          <span id="ret-pag-info"></span>
+          <span id="ret-pag-btns" style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;"></span>
+        </div>
       </div>
 
       <!-- HISTÓRICO -->
@@ -1443,6 +1452,7 @@ function handleWS(event, data) {
       }
       // Se Histórico estiver aberto, recarrega a página atual (a bipagem nova pode entrar nele)
       if (painelAtivo('historico')) renderHistorico();
+      if (painelAtivo('retorno')) agendarRender('retornos');
       break;
     case 'bipagem:del':
       S.bipagens = S.bipagens.filter(b=>b.id!==data.id);
@@ -5436,16 +5446,86 @@ async function addRetorno() {
   } catch(e) { toast(e.erro||'Erro.','err'); }
 }
 
-function renderRetornos() {
+// Lista de retornos: 50 por página, pesquisa e volta para separação, tudo no servidor.
+let retPagina = 1, retBusca = '', _retBuscaTimer = null, _retSeq = 0, _retDados = null;
+function retEsc(v){ return String(v==null?'':v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function retBuscar(agora){
+  clearTimeout(_retBuscaTimer);
+  const aplicar = () => {
+    retBusca = (document.getElementById('ret-busca')?.value || '').trim();
+    retPagina = 1; renderRetornos();
+  };
+  if (agora) aplicar(); else _retBuscaTimer = setTimeout(aplicar, 300);
+}
+function retLimparBusca(){
+  const el = document.getElementById('ret-busca'); if (el) el.value = '';
+  retBusca = ''; retPagina = 1; renderRetornos();
+}
+function retIrPara(p){ retPagina = p; renderRetornos(); }
+function retFmtVolta(r){
+  if (!r.voltou_em) return '<span style="color:var(--text3);">Não voltou</span>';
+  const d = new Date(r.voltou_em);
+  const dia = d.toLocaleDateString('pt-BR', { day:'2-digit', month:'2-digit', timeZone:'America/Sao_Paulo' });
+  const hora = d.toLocaleTimeString('pt-BR', { hour:'2-digit', minute:'2-digit', timeZone:'America/Sao_Paulo' });
+  return `<span style="display:inline-block;padding:2px 8px;border-radius:4px;background:rgba(0,229,160,.12);color:var(--accent);font-size:10px;font-weight:700;margin-right:8px;">VOLTOU</span>`
+       + `<span style="color:var(--text);">${dia} às ${hora}${r.voltou_por ? ', por ' + retEsc(r.voltou_por) : ''}</span>`;
+}
+async function renderRetornos() {
   const tb = document.getElementById('ret-tbody');
-  document.getElementById('ret-label').textContent = S.retornos.length+' retorno'+(S.retornos.length!==1?'s':'');
-  if (!S.retornos.length) { tb.innerHTML='<tr><td colspan="5" class="empty-state">Nenhum retorno.</td></tr>'; return; }
-  tb.innerHTML = S.retornos.map(r=>`<tr>
-    <td class="mono">${r.data}</td><td class="mono">${r.hora}</td>
-    <td style="font-family:var(--mono);color:var(--text);font-size:12px;">${r.etiqueta}</td>
-    <td>${r.motivo||'—'}</td>
-    <td><button class="btn btn-danger-outline btn-sm" onclick="delRet('${r.id}')">✕</button></td>
+  if (!tb) return;
+  const seq = ++_retSeq;
+  let d;
+  try {
+    d = await api('GET', `/api/retornos?pagina=${retPagina}&busca=${encodeURIComponent(retBusca)}`);
+  } catch (e) {
+    if (seq === _retSeq) tb.innerHTML = '<tr><td colspan="6" class="empty-state">Não foi possível carregar os retornos.</td></tr>';
+    return;
+  }
+  if (seq !== _retSeq) return;   // chegou uma resposta mais nova
+  _retDados = d; retPagina = d.pagina;
+  document.getElementById('ret-limpar').style.display = retBusca ? '' : 'none';
+  const n = d.total.toLocaleString('pt-BR');
+  document.getElementById('ret-label').textContent =
+    `${n} retorno${d.total!==1?'s':''}${retBusca ? ' encontrado' + (d.total!==1?'s':'') : ''}` +
+    (d.voltaram ? `, ${d.voltaram.toLocaleString('pt-BR')} ${d.voltaram===1?'voltou':'voltaram'} para separação` : '');
+  if (!d.itens.length) {
+    tb.innerHTML = `<tr><td colspan="6" class="empty-state">${retBusca ? 'Nenhum retorno encontrado para essa etiqueta.' : 'Nenhum retorno.'}</td></tr>`;
+  } else {
+    tb.innerHTML = d.itens.map(r=>`<tr>
+    <td class="mono">${retEsc(r.data)}</td><td class="mono">${retEsc(r.hora)}</td>
+    <td style="font-family:var(--mono);color:var(--text);font-size:12px;">${retEsc(r.etiqueta)}</td>
+    <td>${retEsc(r.motivo)||'—'}</td>
+    <td style="font-size:12px;">${retFmtVolta(r)}</td>
+    <td><button class="btn btn-danger-outline btn-sm" onclick="delRet('${retEsc(r.id)}')">✕</button></td>
   </tr>`).join('');
+  }
+  retRenderPaginacao(d);
+}
+function retRenderPaginacao(d){
+  const box = document.getElementById('ret-paginacao');
+  if (!box) return;
+  if (!d.total) { box.style.display = 'none'; return; }
+  box.style.display = 'flex';
+  const ini = (d.pagina - 1) * d.por_pagina;
+  document.getElementById('ret-pag-info').innerHTML =
+    `Mostrando <b style="color:var(--text);">${(ini+1).toLocaleString('pt-BR')} a ${(ini+d.itens.length).toLocaleString('pt-BR')}</b> de <b style="color:var(--text);">${d.total.toLocaleString('pt-BR')}</b> retorno${d.total===1?'':'s'}`;
+  if (d.paginas <= 1) { document.getElementById('ret-pag-btns').innerHTML = ''; return; }
+  const bt = (txt, p, estado) => {
+    const on = estado === 'on', off = estado === 'off';
+    return `<button ${off ? '' : `onclick="retIrPara(${p})"`}
+      style="background:${on?'var(--accent)':'var(--surface2)'};border:1px solid ${on?'var(--accent)':'var(--border)'};color:${on?'#000':'var(--text2)'};min-width:30px;height:30px;padding:0 9px;border-radius:5px;font-size:12px;font-family:var(--mono);cursor:${off?'not-allowed':'pointer'};opacity:${off?'.4':'1'};font-weight:${on?'700':'400'};">${txt}</button>`;
+  };
+  const p = d.pagina, N = d.paginas, nums = new Set([1, N, p, p-1, p+1, p-2, p+2]);
+  const lista = [...nums].filter(n => n >= 1 && n <= N).sort((a,b)=>a-b);
+  let html = bt('Anterior', p-1, p === 1 ? 'off' : '');
+  let ant = 0;
+  lista.forEach(n => {
+    if (ant && n - ant > 1) html += `<span style="color:var(--text3);padding:0 3px;">…</span>`;
+    html += bt(n, n, n === p ? 'on' : '');
+    ant = n;
+  });
+  html += bt('Próxima', p+1, p === N ? 'off' : '');
+  document.getElementById('ret-pag-btns').innerHTML = html;
 }
 
 async function delRet(id) {
@@ -5687,8 +5767,12 @@ async function exportCSV(tipo){
     filename = 'pendencias_' + new Date().toLocaleDateString('pt-BR').replace(/\//g,'-') + '.csv';
   }
   else if (tipo === 'retornos') {
-    header = ['Data','Hora','Etiqueta','Motivo'];
-    rows = S.retornos.map(r => [r.data,r.hora,r.etiqueta,r.motivo]);
+    header = ['Data','Hora','Etiqueta','Motivo','Voltou para separação em','Voltou por'];
+    let todosRet;
+    try { todosRet = (await api('GET', `/api/retornos?todos=1&busca=${encodeURIComponent(retBusca)}`)).itens; }
+    catch (e) { toast('Não foi possível exportar os retornos.','err'); return; }
+    rows = todosRet.map(r => [r.data,r.hora,r.etiqueta,r.motivo,
+      r.voltou_em ? new Date(r.voltou_em).toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo'}) : '', r.voltou_por||'']);
     filename = 'retornos_' + new Date().toLocaleDateString('pt-BR').replace(/\//g,'-') + '.csv';
   }
   else {

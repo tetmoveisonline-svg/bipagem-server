@@ -935,6 +935,7 @@ app.post('/api/retornos/lote', autenticar, async (req, res) => {
 
     if (!vaoVoltar.length) { client.release(); return res.json({ devolvidas: 0, nao_bipadas: naoBipadas, ja_retornadas: jaRetornadas }); }
 
+    await retVoltasRegistrar(vaoVoltar);
     const { data, hora } = nowBR();
     await client.query('BEGIN');
     const removidas = [];
@@ -2161,6 +2162,7 @@ app.post('/api/retornos', autenticar, async (req, res) => {
       RETURNING *
     `, [uid(), etiqFmt, motivo, data, hora]);
 
+    await retVoltasRegistrar([etiqFmt]);
     const bipResult = await pool.query(`DELETE FROM bipagens WHERE etiqueta = $1 RETURNING *`, [etiqFmt]);
 
     const ret = toISO(retResult.rows[0]);
@@ -2179,11 +2181,74 @@ app.post('/api/retornos', autenticar, async (req, res) => {
 app.delete('/api/retornos/:id', autenticar, async (req, res) => {
   try {
     await pool.query(`DELETE FROM retornos WHERE id = $1`, [req.params.id]);
+    if (_retVoltasPronto) await pool.query(`DELETE FROM retorno_voltas WHERE retorno_id = $1`, [req.params.id]).catch(() => {});
     broadcast('retorno:del', { id: req.params.id });
     res.json({ ok: true });
   } catch (e) {
     console.error(e);
     res.status(500).json({ erro: 'Erro ao remover retorno.' });
+  }
+});
+
+// ── RETORNOS: lista paginada, pesquisa e volta para separação ──
+// Tabela nova, guarda quando e por quem a etiqueta foi bipada de novo depois
+// do retorno. Fica gravado para não se perder se a bipagem for removida depois.
+let _retVoltasPronto = false;
+async function initRetVoltas() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS retorno_voltas (
+      retorno_id TEXT PRIMARY KEY,
+      voltou_em TIMESTAMPTZ NOT NULL,
+      voltou_por TEXT DEFAULT ''
+    )`);
+  _retVoltasPronto = true;
+  setInterval(() => { retVoltasRegistrar(); }, 5 * 60 * 1000);
+}
+// Nunca lança: se falhar, a tela só deixa de mostrar a volta até a próxima tentativa.
+async function retVoltasRegistrar(etiquetas) {
+  if (!_retVoltasPronto) return;
+  try {
+    const filtro = Array.isArray(etiquetas) && etiquetas.length ? `AND r.etiqueta = ANY($1::text[])` : '';
+    await pool.query(`
+      INSERT INTO retorno_voltas (retorno_id, voltou_em, voltou_por)
+      SELECT r.id, b.criado_em, COALESCE(b.colaborador_nome, '')
+      FROM retornos r
+      JOIN LATERAL (
+        SELECT criado_em, colaborador_nome FROM bipagens
+        WHERE etiqueta = r.etiqueta AND criado_em > r.criado_em
+        ORDER BY criado_em ASC LIMIT 1
+      ) b ON true
+      WHERE NOT EXISTS (SELECT 1 FROM retorno_voltas v WHERE v.retorno_id = r.id) ${filtro}
+      ON CONFLICT (retorno_id) DO NOTHING`, filtro ? [etiquetas] : []);
+  } catch (e) { console.error('retVoltasRegistrar:', e.message); }
+}
+
+const RET_POR_PAGINA = 50;
+app.get('/api/retornos', autenticar, async (req, res) => {
+  try {
+    await retVoltasRegistrar();
+    const busca = String(req.query.busca || '').trim().toUpperCase().slice(0, 60);
+    const todos = req.query.todos === '1';
+    const where = busca ? `WHERE r.etiqueta LIKE $1 ESCAPE '\\'` : '';
+    const params = busca ? ['%' + busca.replace(/[\\%_]/g, m => '\\' + m) + '%'] : [];
+    const tot = await pool.query(
+      `SELECT COUNT(*)::int AS total, COUNT(v.retorno_id)::int AS voltaram
+       FROM retornos r LEFT JOIN retorno_voltas v ON v.retorno_id = r.id ${where}`, params);
+    const total = tot.rows[0].total;
+    const paginas = Math.max(1, Math.ceil(total / RET_POR_PAGINA));
+    const pagina = Math.min(paginas, Math.max(1, parseInt(req.query.pagina) || 1));
+    const limite = todos ? `LIMIT 50000` : `LIMIT ${RET_POR_PAGINA} OFFSET ${(pagina - 1) * RET_POR_PAGINA}`;
+    const r = await pool.query(
+      `SELECT r.*, v.voltou_em, v.voltou_por
+       FROM retornos r LEFT JOIN retorno_voltas v ON v.retorno_id = r.id
+       ${where} ORDER BY r.criado_em DESC, r.id ${limite}`, params);
+    res.json({
+      itens: r.rows.map(x => ({ ...toISO(x), voltou_em: x.voltou_em ? new Date(x.voltou_em).toISOString() : null })),
+      total, voltaram: tot.rows[0].voltaram, pagina, paginas, por_pagina: RET_POR_PAGINA
+    });
+  } catch (e) {
+    console.error('GET retornos:', e);
+    res.status(500).json({ erro: 'Erro ao listar retornos.' });
   }
 });
 
@@ -3649,6 +3714,7 @@ initDB()
   .then(() => initInsumos())
   .then(() => initEstq())
   .then(() => initEtq())
+  .then(() => initRetVoltas())
   .then(() => {
     server.listen(PORT, '0.0.0.0', () => console.log(`✓ Servidor na porta ${PORT}`));
   })
