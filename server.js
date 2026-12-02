@@ -951,6 +951,7 @@ app.post('/api/retornos/lote', autenticar, async (req, res) => {
     }
     await client.query('COMMIT');
     client.release();
+    await retAutorRegistrar(criados.map(c => c.id), req);
 
     criados.forEach(c => broadcast('retorno:add', c));
     removidas.forEach(id => broadcast('bipagem:del', { id }));
@@ -2165,6 +2166,7 @@ app.post('/api/retornos', autenticar, async (req, res) => {
     await retVoltasRegistrar([etiqFmt]);
     const bipResult = await pool.query(`DELETE FROM bipagens WHERE etiqueta = $1 RETURNING *`, [etiqFmt]);
 
+    await retAutorRegistrar([retResult.rows[0].id], req);
     const ret = toISO(retResult.rows[0]);
     const bipRemovida = bipResult.rows[0] ? toISO(bipResult.rows[0]) : null;
 
@@ -2182,6 +2184,7 @@ app.delete('/api/retornos/:id', autenticar, async (req, res) => {
   try {
     await pool.query(`DELETE FROM retornos WHERE id = $1`, [req.params.id]);
     if (_retVoltasPronto) await pool.query(`DELETE FROM retorno_voltas WHERE retorno_id = $1`, [req.params.id]).catch(() => {});
+    if (_retVoltasPronto) await pool.query(`DELETE FROM retorno_autores WHERE retorno_id = $1`, [req.params.id]).catch(() => {});
     broadcast('retorno:del', { id: req.params.id });
     res.json({ ok: true });
   } catch (e) {
@@ -2201,8 +2204,24 @@ async function initRetVoltas() {
       voltou_em TIMESTAMPTZ NOT NULL,
       voltou_por TEXT DEFAULT ''
     )`);
+  // Tabela nova: quem registrou cada retorno (usuário logado). Retornos antigos ficam sem autor.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS retorno_autores (
+      retorno_id TEXT PRIMARY KEY,
+      usuario_nome TEXT DEFAULT ''
+    )`);
   _retVoltasPronto = true;
   setInterval(() => { retVoltasRegistrar(); }, 5 * 60 * 1000);
+}
+// Nunca lança: o retorno já foi gravado, só fica sem o nome de quem registrou.
+async function retAutorRegistrar(ids, req) {
+  if (!_retVoltasPronto || !ids.length) return;
+  try {
+    await pool.query(
+      `INSERT INTO retorno_autores (retorno_id, usuario_nome)
+       SELECT x, $2 FROM unnest($1::text[]) x ON CONFLICT (retorno_id) DO NOTHING`,
+      [ids, (req.usuario && req.usuario.nome) || '']);
+  } catch (e) { console.error('retAutorRegistrar:', e.message); }
 }
 // Nunca lança: se falhar, a tela só deixa de mostrar a volta até a próxima tentativa.
 async function retVoltasRegistrar(etiquetas) {
@@ -2239,8 +2258,9 @@ app.get('/api/retornos', autenticar, async (req, res) => {
     const pagina = Math.min(paginas, Math.max(1, parseInt(req.query.pagina) || 1));
     const limite = todos ? `LIMIT 50000` : `LIMIT ${RET_POR_PAGINA} OFFSET ${(pagina - 1) * RET_POR_PAGINA}`;
     const r = await pool.query(
-      `SELECT r.*, v.voltou_em, v.voltou_por
+      `SELECT r.*, v.voltou_em, v.voltou_por, a.usuario_nome AS retirado_por
        FROM retornos r LEFT JOIN retorno_voltas v ON v.retorno_id = r.id
+       LEFT JOIN retorno_autores a ON a.retorno_id = r.id
        ${where} ORDER BY r.criado_em DESC, r.id ${limite}`, params);
     res.json({
       itens: r.rows.map(x => ({ ...toISO(x), voltou_em: x.voltou_em ? new Date(x.voltou_em).toISOString() : null })),

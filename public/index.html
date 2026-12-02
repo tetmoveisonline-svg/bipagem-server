@@ -730,8 +730,8 @@ body{font-family:var(--font);background:var(--bg);color:var(--text);min-height:1
         </div>
         <div class="table-wrap"><div class="tbl-scroll-full">
           <table class="data-table">
-            <thead><tr><th>Data</th><th>Hora</th><th>Etiqueta</th><th>Motivo</th><th>Voltou para separação</th><th></th></tr></thead>
-            <tbody id="ret-tbody"><tr><td colspan="6" class="empty-state">Nenhum retorno.</td></tr></tbody>
+            <thead><tr><th>Data</th><th>Hora</th><th>Etiqueta</th><th>Motivo</th><th>Retirado por</th><th>Voltou para separação</th><th></th></tr></thead>
+            <tbody id="ret-tbody"><tr><td colspan="7" class="empty-state">Nenhum retorno.</td></tr></tbody>
           </table>
         </div></div>
         <div id="ret-paginacao" style="display:none;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 14px;background:var(--surface);border:1px solid var(--border);border-top:none;border-radius:0 0 8px 8px;font-size:12px;color:var(--text2);">
@@ -5478,7 +5478,7 @@ async function renderRetornos() {
   try {
     d = await api('GET', `/api/retornos?pagina=${retPagina}&busca=${encodeURIComponent(retBusca)}`);
   } catch (e) {
-    if (seq === _retSeq) tb.innerHTML = '<tr><td colspan="6" class="empty-state">Não foi possível carregar os retornos.</td></tr>';
+    if (seq === _retSeq) tb.innerHTML = '<tr><td colspan="7" class="empty-state">Não foi possível carregar os retornos.</td></tr>';
     return;
   }
   if (seq !== _retSeq) return;   // chegou uma resposta mais nova
@@ -5489,12 +5489,13 @@ async function renderRetornos() {
     `${n} retorno${d.total!==1?'s':''}${retBusca ? ' encontrado' + (d.total!==1?'s':'') : ''}` +
     (d.voltaram ? `, ${d.voltaram.toLocaleString('pt-BR')} ${d.voltaram===1?'voltou':'voltaram'} para separação` : '');
   if (!d.itens.length) {
-    tb.innerHTML = `<tr><td colspan="6" class="empty-state">${retBusca ? 'Nenhum retorno encontrado para essa etiqueta.' : 'Nenhum retorno.'}</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="7" class="empty-state">${retBusca ? 'Nenhum retorno encontrado para essa etiqueta.' : 'Nenhum retorno.'}</td></tr>`;
   } else {
     tb.innerHTML = d.itens.map(r=>`<tr>
     <td class="mono">${retEsc(r.data)}</td><td class="mono">${retEsc(r.hora)}</td>
     <td style="font-family:var(--mono);color:var(--text);font-size:12px;">${retEsc(r.etiqueta)}</td>
     <td>${retEsc(r.motivo)||'—'}</td>
+    <td style="font-size:12px;">${retEsc(r.retirado_por)||'—'}</td>
     <td style="font-size:12px;">${retFmtVolta(r)}</td>
     <td><button class="btn btn-danger-outline btn-sm" onclick="delRet('${retEsc(r.id)}')">✕</button></td>
   </tr>`).join('');
@@ -5767,11 +5768,11 @@ async function exportCSV(tipo){
     filename = 'pendencias_' + new Date().toLocaleDateString('pt-BR').replace(/\//g,'-') + '.csv';
   }
   else if (tipo === 'retornos') {
-    header = ['Data','Hora','Etiqueta','Motivo','Voltou para separação em','Voltou por'];
+    header = ['Data','Hora','Etiqueta','Motivo','Retirado por','Voltou para separação em','Voltou por'];
     let todosRet;
     try { todosRet = (await api('GET', `/api/retornos?todos=1&busca=${encodeURIComponent(retBusca)}`)).itens; }
     catch (e) { toast('Não foi possível exportar os retornos.','err'); return; }
-    rows = todosRet.map(r => [r.data,r.hora,r.etiqueta,r.motivo,
+    rows = todosRet.map(r => [r.data,r.hora,r.etiqueta,r.motivo,r.retirado_por||'',
       r.voltou_em ? new Date(r.voltou_em).toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo'}) : '', r.voltou_por||'']);
     filename = 'retornos_' + new Date().toLocaleDateString('pt-BR').replace(/\//g,'-') + '.csv';
   }
