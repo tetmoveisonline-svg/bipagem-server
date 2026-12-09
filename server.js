@@ -3754,6 +3754,8 @@ app.get('/api/etq/skus-pendentes', autenticar, estqDisponivel, etqDisponivel, as
       SELECT i.sku, MAX(i.variacao) AS variacao, MAX(i.produto) AS produto, COUNT(DISTINCT i.rastreio)::INTEGER AS etiquetas
       FROM etq_itens i JOIN etq_etiquetas e ON e.rastreio = i.rastreio
       WHERE e.enviado_em > NOW() - INTERVAL '120 days' AND i.sku <> ''
+        -- Só etiquetas enviadas depois da zeragem do estoque: as anteriores não movimentam mais nada.
+        AND e.enviado_em > ${ETQ_SQL_ZERADO}
         AND NOT EXISTS (SELECT 1 FROM estq_itens s WHERE LOWER(s.sku_shopee) = LOWER(i.sku))
       GROUP BY i.sku ORDER BY COUNT(DISTINCT i.rastreio) DESC, i.sku LIMIT 200
     `);
