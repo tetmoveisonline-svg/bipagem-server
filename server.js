@@ -3184,7 +3184,8 @@ app.get('/api/estq/resumo', autenticar, estqDisponivel, async (req, res) => {
     // Lista velha (mais de 10 min): atualiza em segundo plano, sem segurar a tela.
     if (ESTQ_TOKEN && (!conf.sync_em || Date.now() - new Date(conf.sync_em).getTime() > 10 * 60 * 1000)) estqSincronizarProdutos();
     const sh = await pool.query(`SELECT COALESCE(-SUM(quantidade), 0)::INTEGER AS n FROM estq_movimentos
-      WHERE tipo IN ('saida_bipagem', 'saida_desfeita') AND criado_em >= (NOW() AT TIME ZONE 'America/Sao_Paulo')::date::timestamp AT TIME ZONE 'America/Sao_Paulo'`);
+      WHERE tipo IN ('saida_bipagem', 'saida_desfeita') AND criado_em >= (NOW() AT TIME ZONE 'America/Sao_Paulo')::date::timestamp AT TIME ZONE 'America/Sao_Paulo'
+        AND criado_em >= COALESCE((SELECT valor::timestamptz FROM estq_config WHERE chave = 'zerado_em'), '-infinity'::timestamptz)`);
     let fisico = 0, reservado = 0, semSku = 0;
     itens.rows.forEach(i => { fisico += i.fisico; reservado += i.reservado; if (i.ativo && !i.sku_shopee) semSku++; });
     res.json({
@@ -3314,6 +3315,7 @@ app.post('/api/estq/contagem', autenticar, apenasAdmin, estqDisponivel, async (r
       for (const x of limpos) {
         const it = await cli.query('SELECT fisico FROM estq_itens WHERE id = $1 FOR UPDATE', [x.itemId]);
         if (!it.rows.length) throw Object.assign(new Error('item'), { estq: 'Item da contagem não encontrado.' });
+        await cli.query('UPDATE estq_itens SET marco_em = NOW() WHERE id = $1', [x.itemId]);
         const delta = x.contado - it.rows[0].fisico;
         if (delta === 0) { iguais++; continue; }
         await estqMovimentar(cli, x.itemId, delta, 'contagem', { motivo: 'Contagem de estoque', obs, usuario: req.usuario.nome });
@@ -3402,8 +3404,14 @@ async function initEtq() {
       CREATE INDEX IF NOT EXISTS idx_etq_reimp_rastreio ON etq_reimpressoes (rastreio);
 
       ALTER TABLE estq_movimentos ADD COLUMN IF NOT EXISTS reserva INTEGER NOT NULL DEFAULT 0;
+      -- Marco do item: momento da última contagem (ou da zeragem). Coleta anterior ao marco não mexe no saldo.
+      ALTER TABLE estq_itens ADD COLUMN IF NOT EXISTS marco_em TIMESTAMPTZ;
     `);
     _etqPronto = true;
+    // Zeragem única do estoque, pedida pelo administrador em 09/12/2026. Espera 3 minutos
+    // para a versão anterior do servidor já ter saído do ar.
+    const tz = setTimeout(() => { etqZerarUmaVez(); }, Number(process.env.ZERAGEM_ESPERA_MS) || 3 * 60 * 1000);
+    if (tz.unref) tz.unref();
     console.log('[etiquetas] gerador de etiqueta e reserva prontos');
     const t = setInterval(() => { etqAgendar(null); }, 60 * 1000);
     if (t.unref) t.unref();
@@ -3435,6 +3443,29 @@ async function etqLancar(cli, itemId, dFis, dRes, tipo, info) {
   `, [itemId, tipo, dFis, antes, depois, info.motivo || '', info.origem || '', info.usuario || '', dRes]);
   return { fisico: depois, reservado };
 }
+// Zera físico e reservado de todos os itens, uma única vez. Fica registrado em Movimentações
+// com o saldo que havia antes. A partir daqui só conta o que acontecer depois.
+async function etqZerarUmaVez() {
+  try {
+    const ja = await pool.query(`SELECT 1 FROM estq_config WHERE chave = 'zerado_em'`);
+    if (ja.rows.length) return;
+    const n = await estqTx(async cli => {
+      const ja2 = await cli.query(`SELECT 1 FROM estq_config WHERE chave = 'zerado_em'`);
+      if (ja2.rows.length) return null;
+      await cli.query('LOCK TABLE estq_itens IN EXCLUSIVE MODE');
+      const m = await cli.query(`
+        INSERT INTO estq_movimentos (item_id, tipo, quantidade, saldo_antes, saldo_depois, motivo, obs, origem, usuario_nome, reserva)
+        SELECT id, 'zeragem', -fisico, fisico, 0, 'Estoque zerado', 'Zeragem geral pedida pelo administrador', '', 'Sistema', -reservado
+        FROM estq_itens WHERE fisico <> 0 OR reservado <> 0`);
+      await cli.query(`UPDATE estq_itens SET fisico = 0, reservado = 0, marco_em = NOW(), atualizado_em = NOW()`);
+      await cli.query(`UPDATE etq_itens SET estado = '', item_id = NULL, atualizado_em = NOW() WHERE estado = 'reservado'`);
+      await cli.query(`INSERT INTO estq_config (chave, valor) VALUES ('zerado_em', NOW()::text)`);
+      return m.rowCount;
+    });
+    if (n !== null) { console.log(`[estoque] estoque zerado: ${n} itens tinham saldo ou reserva`); broadcast('estq:atualizado', {}); }
+  } catch (e) { console.error('[estoque] erro ao zerar o estoque:', e.message); }
+}
+const ETQ_SQL_ZERADO = `COALESCE((SELECT valor::timestamptz FROM estq_config WHERE chave = 'zerado_em'), '-infinity'::timestamptz)`;
 const ETQ_TRANSICOES = {
   '>reservado':         { f: 0,  r: 1,  tipo: 'reserva' },
   '>saiu':              { f: -1, r: 0,  tipo: 'saida_bipagem' },
@@ -3468,22 +3499,32 @@ async function etqConferir() {
       if (alvo.length) { params.push(Array.from(new Set(alvo)).slice(0, 5000)); filtro = `i.rastreio = ANY($1::text[])`; }
       const r = await pool.query(`
         SELECT i.id, i.rastreio, i.sku, i.variacao, i.qtd, i.estado, i.item_id, ${ETQ_SQL_DESEJADO} AS desejado,
-               s.id AS item_sku, b.usuario_nome AS bipado_por, b.coletada_por
+               s.id AS item_sku, b.usuario_nome AS bipado_por, b.coletada_por,
+               (b.coletada_em IS NOT NULL AND b.coletada_em <= COALESCE(s2.marco_em, s.marco_em, ${ETQ_SQL_ZERADO})) AS antes_marco
         FROM etq_itens i
         JOIN etq_etiquetas e ON e.rastreio = i.rastreio
         LEFT JOIN bipagens b ON b.etiqueta = i.rastreio
         LEFT JOIN estq_itens s ON i.sku <> '' AND LOWER(s.sku_shopee) = LOWER(i.sku)
+        LEFT JOIN estq_itens s2 ON s2.id = i.item_id
         WHERE ${filtro}
           AND i.estado <> (${ETQ_SQL_DESEJADO})
           AND (i.estado <> '' OR s.id IS NOT NULL)
+          -- Bipagem apagada (fechamento do mês ou retorno) nunca desfaz uma saída já lançada.
+          AND NOT (i.estado = 'saiu' AND b.etiqueta IS NULL)
+          -- Nada retroativo: bipagem anterior à zeragem não reserva, coleta anterior ao marco do item não dá saída.
+          AND NOT (i.estado = '' AND b.coletada_em IS NULL AND b.criado_em <= ${ETQ_SQL_ZERADO})
+          AND NOT (i.estado = '' AND b.coletada_em IS NOT NULL AND b.coletada_em <= COALESCE(s.marco_em, ${ETQ_SQL_ZERADO}))
         ORDER BY i.id
         LIMIT 1000
       `, params);
       let mudou = false;
       const reservas = {};
       for (const row of r.rows) {
-        const t = ETQ_TRANSICOES[row.estado + '>' + row.desejado];
+        let t = ETQ_TRANSICOES[row.estado + '>' + row.desejado];
         if (!t) continue;
+        // Reservada e coletada antes da contagem do item: a peça já não estava na contagem, só baixa a reserva.
+        const soReserva = row.estado === 'reservado' && row.desejado === 'saiu' && row.antes_marco;
+        if (soReserva) t = { f: 0, r: -1, tipo: 'reserva_liberada' };
         try {
           const feito = await estqTx(async cli => {
             const atual = await cli.query('SELECT estado, item_id, qtd FROM etq_itens WHERE id = $1 FOR UPDATE', [row.id]);
@@ -3494,7 +3535,7 @@ async function etqConferir() {
             const saldo = await etqLancar(cli, itemId, t.f * q, t.r * q, t.tipo, {
               origem: 'Etiqueta ' + row.rastreio,
               usuario: (row.desejado === 'saiu' ? row.coletada_por : row.bipado_por) || '',
-              motivo: t.tipo === 'reserva_liberada' ? 'Bipagem cancelada ou excluída' : (t.tipo === 'saida_desfeita' ? 'Coleta desfeita' : '')
+              motivo: soReserva ? 'Coletada antes da contagem' : t.tipo === 'reserva_liberada' ? 'Bipagem cancelada ou excluída' : (t.tipo === 'saida_desfeita' ? 'Coleta desfeita' : '')
             });
             if (!saldo) return null;
             await cli.query('UPDATE etq_itens SET estado = $1, item_id = $2, atualizado_em = NOW() WHERE id = $3',
