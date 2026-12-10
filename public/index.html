@@ -5697,6 +5697,7 @@ async function carregarUsuarios() {
           <div class="usuario-chip-user">@${u.username}</div>
         </div>
         <div class="usuario-chip-actions">
+          <button class="btn btn-ghost btn-sm" onclick="mudarPerfil(${u.id},'${u.role==='admin'?'user':'admin'}')">${u.role==='admin'?'Tirar admin':'Tornar admin'}</button>
           <button class="btn btn-ghost btn-sm" onclick="resetarSenha(${u.id},'${u.username}')" title="Redefinir senha">🔑</button>
           ${u.role!=='admin'||usuarios.filter(x=>x.role==='admin').length>1?`<button class="btn btn-danger-outline btn-sm" onclick="delUsuario(${u.id})">✕</button>`:''}
         </div>
@@ -5718,6 +5719,14 @@ async function addUsuario() {
     carregarUsuarios();
     toast('Usuário criado.','ok');
   } catch(e) { toast(e.erro||'Erro.','err'); }
+}
+
+async function mudarPerfil(id, role) {
+  try {
+    await api('PUT',`/api/usuarios/${id}/role`,{role});
+    carregarUsuarios();
+    toast(role==='admin'?'Usuário agora é administrador.':'Usuário deixou de ser administrador.','ok');
+  } catch(e) { toast(e.message||'Não foi possível mudar o perfil.','err'); }
 }
 
 async function delUsuario(id) {

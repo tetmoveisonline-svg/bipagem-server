@@ -439,6 +439,26 @@ app.post('/api/usuarios', autenticar, apenasAdmin, async (req, res) => {
   }
 });
 
+// Muda o perfil de um usuário (admin ou user). Nunca deixa o sistema sem administrador.
+app.put('/api/usuarios/:id/role', autenticar, apenasAdmin, async (req, res) => {
+  try {
+    const id = toInt(req.params.id);
+    const role = req.body && req.body.role;
+    if (!['admin', 'user'].includes(role)) return res.status(400).json({ erro: 'Perfil inválido.' });
+    if (role === 'user') {
+      const adm = await pool.query(`SELECT COUNT(*)::int AS n FROM usuarios WHERE role = 'admin' AND id <> $1`, [id]);
+      if (adm.rows[0].n === 0) return res.status(400).json({ erro: 'O sistema precisa ter pelo menos um administrador.' });
+    }
+    const r = await pool.query(`UPDATE usuarios SET role = $1 WHERE id = $2 RETURNING id, username, nome, role`, [role, id]);
+    if (r.rowCount === 0) return res.status(404).json({ erro: 'Usuário não encontrado.' });
+    console.log(`[usuarios] ${req.usuario.nome} mudou o perfil de ${r.rows[0].username} para ${role}`);
+    res.json(r.rows[0]);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ erro: 'Erro ao mudar o perfil.' });
+  }
+});
+
 app.put('/api/usuarios/:id/senha', autenticar, apenasAdmin, async (req, res) => {
   try {
     const { senha } = req.body;
